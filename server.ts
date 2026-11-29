@@ -100,7 +100,7 @@ function envInt(name: string, fallback: number, min: number): number {
   const n = Number(raw);
   if (!Number.isInteger(n) || n < min) {
     process.stderr.write(
-      `mcp-nychousing: ${name}=${JSON.stringify(raw)} is not an integer >= ${min}; using the default ${fallback}.\n`,
+      `${JSON.stringify({ event: "invalid_environment_integer", setting: name, minimum: min, fallback })}\n`,
     );
     return fallback;
   }
