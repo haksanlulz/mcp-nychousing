@@ -274,3 +274,54 @@ describe("protocol and transport errors", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("building_profile: a failed source", () => {
+  it("comes back as an unavailable section while the rest of the profile and the timeline still return", async () => {
+    fetchMock.mockImplementation(async (url: URL) => {
+      if (url.pathname.includes("wvxf-dwi5")) {
+        return { ok: false, status: 400, text: async () => JSON.stringify({ error: true, message: "dataset unavailable" }) };
+      }
+      if (url.pathname.includes("tesw-yqqr")) return jsonResponse([registration(1)]);
+      if (url.pathname.includes("ygpa-z7cr") && url.searchParams.get("$group")) return jsonResponse([{ complaint_status: "OPEN", n: "3" }]);
+      const select = url.searchParams.get("$select") ?? "";
+      if (select.includes("count(1)") && !url.searchParams.get("$group")) return jsonResponse([{ n: "0" }]);
+      return jsonResponse([]);
+    });
+    const res = await call("building_profile", { ...BRONX, include_timeline: true });
+    expect(res.isError).toBeFalsy();
+    const body = payload(res);
+    expect(body.hpd_violations).toBeNull();
+    expect(body.unavailable_sections.hpd_violations).toMatch(/dataset unavailable/);
+    expect(body.hpd_complaints.total).toBe(3);
+    expect(body.registered_with_hpd).toBe(true);
+    expect(body.activity_timeline.partial).toBe(true);
+    expect(body.activity_timeline.sources.hpd_violations.available).toBe(false);
+  });
+
+  it("is still an error when every source fails, since there is no profile to return", async () => {
+    fetchMock.mockImplementation(async () => (
+      { ok: false, status: 400, text: async () => JSON.stringify({ error: true, message: "dataset unavailable" }) }
+    ));
+    const res = await call("building_profile", { ...BRONX, include_timeline: true });
+    expect(res.isError).toBe(true);
+  });
+
+  it("does not read as an empty building when a section is unavailable", async () => {
+    fetchMock.mockImplementation(async (url: URL) => {
+      if (url.pathname.includes("wvxf-dwi5")) {
+        return { ok: false, status: 400, text: async () => JSON.stringify({ error: true, message: "dataset unavailable" }) };
+      }
+      const select = url.searchParams.get("$select") ?? "";
+      if (select.includes("count(1)") && !url.searchParams.get("$group")) return jsonResponse([{ n: "0" }]);
+      return jsonResponse([]);
+    });
+    const res = await call("building_profile", BRONX);
+    expect(res.isError).toBeFalsy();
+    const body = payload(res);
+    expect(body.hpd_violations).toBeNull();
+    expect(body.registered_with_hpd).toBe(false);
+    expect(body.note).toMatch(/Could not read: hpd_violations/);
+    expect(body.note).not.toMatch(/No rows matched/);
+    expect(body.found_in_other_boroughs).toBeUndefined();
+  });
+});

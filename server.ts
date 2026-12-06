@@ -2362,9 +2362,31 @@ async function buildingProfile(args: Row): Promise<unknown> {
   if (typeof timelineLimit !== "number" || !Number.isInteger(timelineLimit) || timelineLimit < 1 || timelineLimit > 100) throw new Error("timeline_limit must be an integer from 1 to 100.");
   const timelineSince = normSince(args.timeline_since, "timeline_since");
 
+  // Each section is read on its own. A source that fails (an upstream error,
+  // a dataset that is down) comes back as null with its error under
+  // unavailable_sections, and the rest of the profile still returns. Null is
+  // not zero: a failed read is never reported as a clean count.
+  // When every source fails there is no profile to return, so the first error
+  // is raised as the tool's error instead of an all-null profile.
+  const unavailable: Record<string, string> = {};
+  let firstError: unknown;
+  let sectionsRead = 0;
+  const section = async <T>(name: string, read: () => Promise<T>): Promise<T | null> => {
+    sectionsRead++;
+    try {
+      return await read();
+    } catch (error) {
+      firstError ??= error;
+      unavailable[name] = error instanceof Error ? error.message : String(error);
+      return null;
+    }
+  };
+
   // Resolve the canonical HPD house-number spelling ONCE (Queens hyphenation),
-  // then reuse it for every HPD-keyed dataset below.
-  const resolved = await resolveBuilding(houseNumberInput, street, boro);
+  // then reuse it for every HPD-keyed dataset below. If the registrations read
+  // fails, the other sections are keyed on the spelling the caller gave.
+  const resolvedRead = await section("registrations", () => resolveBuilding(houseNumberInput, street, boro));
+  const resolved = resolvedRead ?? { houseNumber: houseNumberInput, matchedVariant: false, registrations: [] as Row[], truncated: false };
   const hn = resolved.houseNumber;
   const registrations = resolved.registrations.map(normRegistration);
 
@@ -2372,34 +2394,31 @@ async function buildingProfile(args: Row): Promise<unknown> {
   // each contact once per building the registration covers. The list is at most
   // PROFILE_REGISTRATION_CAP ids, well inside one IN() clause.
   const regIds = registrations.map((r) => num((r as Row).registration_id)).filter((n): n is number => n != null);
-  const { contacts, filings: contactFilings, truncated: contactsTruncated } = await registrationContacts(regIds);
+  const contactRead = await section("contacts", () => registrationContacts(regIds));
 
   // HPD violations by class.
   const violationWhere = whereAnd([eqTextCI("housenumber", hn), eqText("boro", boro.text), likeCI("streetname", street)]);
-  const violSummary = await sodaGet(DATASET.violations, {
+  const violations = await section("hpd_violations", async () => tally(await sodaGet(DATASET.violations, {
     $select: "class,count(1) as n",
     $where: violationWhere,
     $group: "class",
-  });
-  const violations = tally(violSummary, "class");
+  }), "class"));
 
   // HPD complaints by status.
   const complaintWhere = whereAnd([eqTextCI("house_number", hn), eqText("borough", boro.text), likeCI("street_name", street)]);
-  const compSummary = await sodaGet(DATASET.complaints, {
+  const complaints = await section("hpd_complaints", async () => tally(await sodaGet(DATASET.complaints, {
     $select: "complaint_status,count(1) as n",
     $where: complaintWhere,
     $group: "complaint_status",
-  });
-  const complaints = tally(compSummary, "complaint_status");
+  }), "complaint_status"));
 
   // HPD litigation by status (boroid is numeric here).
   const litigationWhere = whereAnd([eqTextCI("housenumber", hn), eqNum("boroid", boro.id), likeCI("streetname", street)]);
-  const litSummary = await sodaGet(DATASET.litigations, {
+  const litigation = await section("hpd_litigation", async () => tally(await sodaGet(DATASET.litigations, {
     $select: "casestatus,count(1) as n",
     $where: litigationWhere,
     $group: "casestatus",
-  });
-  const litigation = tally(litSummary, "casestatus");
+  }), "casestatus"));
 
   // Marshal-executed evictions. 6z8x-wfk4 stores ONE free-text address line
   // that frequently carries a house-number RANGE and an abbreviated or mangled
@@ -2448,46 +2467,54 @@ async function buildingProfile(args: Row): Promise<unknown> {
     streetAnchored("eviction_address", evictionStreet),
     inText("borough", boro.evictionAliases),
   ]);
-  const evictRows = await sodaGet(DATASET.evictions, {
-    $select: "eviction_address,count(1) as n",
-    $where: evictWhere,
-    $group: "eviction_address",
-    $order: "eviction_address",
-    $limit: EVICTION_ADDRESS_CAP,
+  const evictions = await section("evictions_executed", async () => {
+    const evictRows = await sodaGet(DATASET.evictions, {
+      $select: "eviction_address,count(1) as n",
+      $where: evictWhere,
+      $group: "eviction_address",
+      $order: "eviction_address",
+      $limit: EVICTION_ADDRESS_CAP,
+    });
+    // The headline count is its own aggregate, not a sum of the page above:
+    // that page stops at EVICTION_ADDRESS_CAP distinct spellings, and summing
+    // it would make the display cap silently become the count.
+    const evictTotalRows = await sodaGet(DATASET.evictions, { $select: "count(1) as n", $where: evictWhere });
+    return {
+      addresses: evictRows.map((r) => ({ address: str(r.eviction_address), count: num(r.n) ?? 0 })),
+      truncated: evictRows.length >= EVICTION_ADDRESS_CAP,
+      executed: num(evictTotalRows[0]?.n) ?? 0,
+    };
   });
-  const evictionAddresses = evictRows.map((r) => ({ address: str(r.eviction_address), count: num(r.n) ?? 0 }));
-  const evictionsTruncated = evictRows.length >= EVICTION_ADDRESS_CAP;
-  // The headline count is its own aggregate, not a sum of the page above:
-  // that page stops at EVICTION_ADDRESS_CAP distinct spellings, and summing
-  // it would make the display cap silently become the count.
-  const evictTotalRows = await sodaGet(DATASET.evictions, { $select: "count(1) as n", $where: evictWhere });
-  const evictionsExecuted = num(evictTotalRows[0]?.n) ?? 0;
 
   // AEP (Title Case boro; upper() both sides handles it), vacate (2-letter),
   // bedbug (uppercase), HWO charge count (uppercase).
   // Both read one row past what they list, so a capped history says so.
-  const aepRead = await sodaGet(DATASET.aep, {
+  const aepRead = await section("aep", () => sodaGet(DATASET.aep, {
     $where: whereAnd([eqTextCI("phn", hn), eqTextCI("boro", boro.text), likeCI("street_address", street)]),
     $order: "aep_start_date DESC",
     $limit: PROFILE_AEP_CAP + 1,
-  });
-  const aepRows = aepRead.slice(0, PROFILE_AEP_CAP);
-  const vacateRead = await sodaGet(DATASET.vacate, {
+  }));
+  const aepRows = aepRead?.slice(0, PROFILE_AEP_CAP) ?? null;
+  const vacateRead = await section("vacate_orders", () => sodaGet(DATASET.vacate, {
     $where: whereAnd([eqTextCI("house_number", hn), eqText("boro_short_name", boro.short), likeCI("street_name", street)]),
     $order: "vacate_effective_date DESC",
     $limit: PROFILE_VACATE_CAP + 1,
-  });
-  const vacateRows = vacateRead.slice(0, PROFILE_VACATE_CAP);
-  const bedbugRows = await sodaGet(DATASET.bedbug, {
+  }));
+  const vacateRows = vacateRead?.slice(0, PROFILE_VACATE_CAP) ?? null;
+  const bedbugRows = await section("bedbug_filings", () => sodaGet(DATASET.bedbug, {
     $where: whereAnd([eqTextCI("house_number", hn), eqText("borough", boro.text), likeCI("street_name", street)]),
     $order: "filing_date DESC",
     $limit: 3,
-  });
-  const hwoRows = await sodaGet(DATASET.hwo, {
+  }));
+  const emergencyRepairCharges = await section("emergency_repair_charges", async () => num((await sodaGet(DATASET.hwo, {
     $select: "count(1) as n",
     $where: whereAnd([eqTextCI("housenumber", hn), eqText("boro", boro.text), likeCI("streetname", street)]),
-  });
-  const emergencyRepairCharges = num(hwoRows[0]?.n) ?? 0;
+  }))[0]?.n) ?? 0);
+  const unavailableNames = Object.keys(unavailable);
+  // Contacts are skipped without a request when no registration was read, so
+  // they do not count as a source that answered.
+  const contactsAnswered = contactRead !== null && regIds.length > 0;
+  if (unavailableNames.length >= sectionsRead - (contactsAnswered ? 0 : 1)) throw firstError;
 
   // A profile that found NOTHING anywhere is the silent zero this tool's own
   // description ("START HERE") makes the most costly: a de-hyphenated outer-
@@ -2497,15 +2524,18 @@ async function buildingProfile(args: Row): Promise<unknown> {
   // other section above was keyed on the literal spelling the caller gave.
   // emptyBuildingNote names the spellings tried and the substring-matched
   // street, the same rescue building_violations and building_complaints ship.
+  // A section that could not be read is not evidence of nothing, so any
+  // unavailable section rules the empty verdict out.
   const foundNothing =
+    unavailableNames.length === 0 &&
     registrations.length === 0 &&
-    violations.total === 0 &&
-    complaints.total === 0 &&
-    litigation.total === 0 &&
-    evictionsExecuted === 0 &&
-    aepRows.length === 0 &&
-    vacateRows.length === 0 &&
-    bedbugRows.length === 0 &&
+    violations?.total === 0 &&
+    complaints?.total === 0 &&
+    litigation?.total === 0 &&
+    evictions?.executed === 0 &&
+    aepRows?.length === 0 &&
+    vacateRows?.length === 0 &&
+    bedbugRows?.length === 0 &&
     emergencyRepairCharges === 0;
   const profileVariants = houseNumberVariants(houseNumberInput, { hyphenateDigits: boro.text === "QUEENS" });
   const elsewhere = foundNothing ? await otherBoroughsWithAddress(profileVariants, street, boro) : undefined;
@@ -2523,40 +2553,46 @@ async function buildingProfile(args: Row): Promise<unknown> {
       street,
       borough: boro.text,
     },
-    registered_with_hpd: registrations.length > 0,
+    registered_with_hpd: resolvedRead ? registrations.length > 0 : null,
+    // Sections whose source could not be read, with the error. Each one is
+    // null in the profile, not zero.
+    unavailable_sections: unavailableNames.length ? unavailable : undefined,
     activity_timeline: timeline,
-    registrations,
+    registrations: resolvedRead ? registrations : null,
     // More registrations matched than are listed (a short street fragment can
     // match several buildings); contacts cover the listed ones only.
     registrations_truncated: resolved.truncated || undefined,
-    contacts,
-    contact_filings: contactFilings,
-    contacts_truncated: contactsTruncated || undefined,
-    hpd_violations: { total: violations.total, by_class: violations.by },
-    hpd_complaints: { total: complaints.total, by_status: complaints.by },
-    hpd_litigation: { total: litigation.total, by_status: litigation.by },
-    evictions_executed: evictionsExecuted,
+    contacts: contactRead?.contacts ?? null,
+    contact_filings: contactRead?.filings ?? null,
+    contacts_truncated: contactRead?.truncated || undefined,
+    hpd_violations: violations ? { total: violations.total, by_class: violations.by } : null,
+    hpd_complaints: complaints ? { total: complaints.total, by_status: complaints.by } : null,
+    hpd_litigation: litigation ? { total: litigation.total, by_status: litigation.by } : null,
+    evictions_executed: evictions?.executed ?? null,
     // The stored spellings behind the count. Both axes are anchored, but the
     // match is still wider than exact — a longer street ending in the same type
     // word ("MORRIS AVENUE EAST" under "Morris Avenue") matches — so the rows
     // are shown here rather than hidden inside the number.
-    evictions_matched_addresses: evictionAddresses,
+    evictions_matched_addresses: evictions?.addresses ?? null,
     // Which street spelling the eviction anchor actually used, when it is not
     // the one passed. The count is unauditable without it.
     evictions_street_matched:
       evictionStreet.trim().toUpperCase() === street.trim().toUpperCase() ? undefined : evictionStreet,
-    evictions_addresses_truncated: evictionsTruncated || undefined,
-    aep: {
+    evictions_addresses_truncated: evictions?.truncated || undefined,
+    aep: aepRows && aepRead ? {
       in_program_history: aepRows.length > 0,
       records: aepRows.map(normAep),
       truncated: aepRead.length > PROFILE_AEP_CAP || undefined,
-    },
-    vacate_orders: vacateRows.map(normVacate),
-    vacate_orders_truncated: vacateRead.length > PROFILE_VACATE_CAP || undefined,
-    bedbug_filings: bedbugRows.map(normBedbug),
+    } : null,
+    vacate_orders: vacateRows?.map(normVacate) ?? null,
+    vacate_orders_truncated: (vacateRead && vacateRead.length > PROFILE_VACATE_CAP) || undefined,
+    bedbug_filings: bedbugRows?.map(normBedbug) ?? null,
     emergency_repair_charges: emergencyRepairCharges,
     found_in_other_boroughs: elsewhere?.found,
     note: joinNotes(
+      unavailableNames.length
+        ? `Could not read: ${unavailableNames.join(", ")}. Those sections are null, not zero; see unavailable_sections and retry, or use the matching detail tool.`
+        : undefined,
       resolved.matchedVariant
         ? `No exact match for "${houseNumberInput}"; the profile uses HPD's stored house number "${hn}" (NYC outer-borough addresses are stored hyphenated, e.g. 120-15).`
         : foundNothing
