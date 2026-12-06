@@ -25,7 +25,7 @@ const fields: Record<string, string[]> = {
   dob_building: ["house_number", "street", "borough"],
   building_311: ["address", "borough", "complaint_type", "since"],
 };
-const constrained = new Set(["borough", "since", "timeline_since"]);
+const constrained = new Set(["borough", "since", "timeline_since", "violation_class"]);
 const base = (name: string): Record<string, unknown> => name === "landlord_portfolio"
   ? { name: "Example owner", borough: "Bronx" }
   : name === "eviction_lookup" || name === "building_311"

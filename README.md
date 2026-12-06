@@ -23,7 +23,7 @@ For a recent history alongside the totals, call `building_profile` with `include
 | `building_profile` | `house_number`, `street`, `borough` (all required), `include_timeline`, `timeline_limit`, `timeline_since` | One-call profile across ten datasets: registration (`tesw-yqqr`) + contacts (`feu5-w2e2`), violation counts by class, complaint counts by status, litigation counts by status, executed-eviction count, AEP status (`hcir-3275`), vacate orders (`tb8q-a3ar`), latest bedbug filings (`wz6d-d3jb`), and emergency-repair charge count (`sbnd-xujn`). Opt into a dated activity timeline as described above. Start here, then drill down. |
 | `true_owner` | `house_number`, `street`, `borough` (all required), `docs_limit` | Ownership from the property record rather than HPD's filings: the DOF assessment-roll owner (PLUTO `64uk-42ks`), recent recorded deeds/mortgages with named parties (ACRIS `8h5j-fqxa` -> `bnx9-e6tj` -> `636b-3b5g`), and Speculation Watch List hits (`adax-9mit`). Always surfaces `latest_deed` (the newest DEED-family instrument, chased specifically even when the newest documents are other paperwork). Staten Island instruments are with the Richmond County Clerk, not ACRIS. |
 | `dob_building` | `house_number`, `street`, `borough` (all required), `limit` | Department of Buildings records (a different agency from HPD): DOB violations (`3h2n-5cm9`, by-category summary) and DOB complaints (`eabe-havv`, by-status summary). DOB dates arrive in the agency's raw formats. |
-| `building_311` | `address`, `borough` (both required), `complaint_type`, `since`, `limit` | 311 service requests (`erm2-nwe9`) for an address, defaulting to the heat/hot-water types; pass `complaint_type` for any other. Newest-first with a by-status summary. Uses the dataset's full-text index (`$q`) so the 40M-row table answers fast. |
+| `building_311` | `address`, `borough` (both required), `complaint_type`, `since`, `limit` | 311 service requests (`erm2-nwe9`) for an address, defaulting to the heat/hot-water types; pass `complaint_type` for any other. Newest-first with a by-status summary. Uses the dataset's full-text index (`$q`) so the 40M-row table answers fast. The dataset starts 2020-01-01; requests from 2010-2019 are in `76ig-c548`, which is not queried, and every response says so in `coverage`. |
 
 `borough` accepts Manhattan, Bronx, Brooklyn, Queens, or Staten Island (also `MN`/`BX`/`BK`/`QN`/`SI` or the codes 1 to 5). `violation_class` is one of A (non-hazardous), B (hazardous), C (immediately hazardous), I (informational). `since` is an ISO date (`YYYY-MM-DD`).
 
@@ -46,7 +46,7 @@ Dataset ids and column notes:
 | Evictions | `6z8x-wfk4` | Marshal-executed only. Combined `eviction_address` string plus `borough`. |
 | DOB Violations | `3h2n-5cm9` | `boro` is a NUMERIC-as-text code 1-5 (plus legacy junk rows). Dates in DOB's raw formats (often `YYYYMMDD`). |
 | DOB Complaints | `eabe-havv` | NO borough column at all; the `community_board` first digit is the borough code (filtered via `starts_with`). |
-| 311 Service Requests | `erm2-nwe9` | ~40M rows; a bare `LIKE` over `incident_address` full-scans and times out, so the address rides the indexed `$q` full-text parameter with the `LIKE` as refiner. Borough is uppercase text. |
+| 311 Service Requests | `erm2-nwe9` | 2020 to present (2010-2019 is the separate `76ig-c548`, not queried). ~40M rows; a bare `LIKE` over `incident_address` full-scans and times out, so the address rides the indexed `$q` full-text parameter with the `LIKE` as refiner. Borough is uppercase text. |
 | Bedbug Filings | `wz6d-d3jb` | Borough uppercase text. Infested / eradicated / re-infested unit counts per filing period. |
 | AEP (Alternative Enforcement) | `hcir-3275` | `boro` is Title Case text ("Bronx"); matched case-insensitively. |
 | Vacate Orders | `tb8q-a3ar` | `boro_short_name` is the 2-letter code (BX/BK/MN/QN/SI). |
@@ -135,7 +135,7 @@ The token is never logged.
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `NYC_APP_TOKEN` | unset | Socrata app token, sent as `X-App-Token`. Optional; raises the rate limit only. A value still containing `${` is treated as unset. |
-| `SODA_HTTP_ATTEMPTS` | `3` | Attempts per outbound request (minimum 1). 429, 5xx and transport errors are retried with backoff; other 4xx and a non-JSON body are not. |
+| `SODA_HTTP_ATTEMPTS` | `3` | Attempts per outbound request (minimum 1). 429, 5xx and transport errors are retried with backoff; other 4xx, a non-JSON body, and a query-error object returned with HTTP 200 are not. |
 | `SODA_CACHE_TTL_MS` | `28800000` (8h) | Lifetime of a cached response, matched to HPD's 8-hour extract refresh. `0` disables the cache. In memory, successful reads only. |
 | `SODA_CACHE_MAX` | `300` | Cached responses kept before the least recently used is evicted (minimum 1). |
 
