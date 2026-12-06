@@ -1575,7 +1575,7 @@ const TOOLS: Tool[] = [
     inputSchema: {
       type: "object",
       properties: {
-        address: { type: "string", description: 'Street address, e.g. "1520 SEDGWICK AVENUE" (matched case-insensitively as a substring of the 311 incident address).' },
+        address: { type: "string", description: 'Street address, e.g. "1520 SEDGWICK AVENUE" (found by whole-word search, so give the full street name: "Sedg" does not find "SEDGWICK"; then matched case-insensitively within the 311 incident address).' },
         borough: { type: "string", description: BOROUGH_DESC },
         complaint_type: { type: "string", description: "Optional 311 complaint type (exact, case-insensitive). Omit for the heat/hot-water types." },
         since: { type: "string", description: "Only requests created on/after this ISO date (YYYY-MM-DD)." },
