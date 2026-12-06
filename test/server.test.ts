@@ -537,7 +537,7 @@ describe("house-number hyphenation (Queens silent-zero)", () => {
     expect(__test.houseNumberVariants("12015", { hyphenateDigits: true })).toEqual(["12015", "120-15"]);
     // Spaced/hyphenated input normalizes across separators regardless of borough.
     expect(__test.houseNumberVariants("120 15")).toEqual(["120 15", "120-15", "12015"]);
-    expect(__test.houseNumberVariants("120-15")).toEqual(["120-15", "12015"]);
+    expect(__test.houseNumberVariants("120-15")).toEqual(["120-15", "120 15", "12015"]);
     // Non-Queens plain digits are left alone (no spurious "15-20" for "1520").
     expect(__test.houseNumberVariants("1520")).toEqual(["1520"]);
     expect(__test.houseNumberVariants("1520", { hyphenateDigits: true })).toEqual(["1520", "15-20"]);
@@ -1800,20 +1800,24 @@ describe("true_owner", () => {
     });
 
     it("puts the truncation caveat on latest_deed, not only in acris_note", async () => {
-      const legals = Array.from({ length: 1000 }, (_, i) => ({ document_id: `2020031000${600000 + i}` }));
-      fetchMock
-        .mockResolvedValueOnce(jsonResponse([PLUTO_ROW]))
-        .mockResolvedValueOnce(jsonResponse(legals))
-        .mockResolvedValue(jsonResponse([{ document_id: "2020031000627001", doc_type: "DEED", recorded_datetime: "2020-05-13T00:00:00.000" }]));
+      // The legals are paged to the end, so the cap is reached only past five
+      // full pages; one more id sits beyond it.
+      const legals = Array.from({ length: 5_001 }, (_, i) => ({ document_id: `2020031000${600000 + i}` }));
+      fetchMock.mockImplementation(async (url: URL) => {
+        if (url.pathname.includes("64uk-42ks")) return jsonResponse([PLUTO_ROW]);
+        if (url.pathname.includes("8h5j-fqxa")) return pagedRows(legals)(url);
+        return jsonResponse([{ document_id: "2020031000627001", doc_type: "DEED", recorded_datetime: "2020-05-13T00:00:00.000" }]);
+      });
       const body = payload(await call("true_owner", { house_number: "1520", street: "Sedgwick Avenue", borough: "Bronx" }));
 
-      expect(String(body.acris_note)).toMatch(/at least 1000/);
-      expect(String(body.latest_deed.caveat)).toMatch(/cap|older deed/i);
+      expect(String(body.acris_note)).toMatch(/at least 5000/);
+      expect(String(body.acris_note)).toMatch(/NEWER/);
+      expect(String(body.latest_deed.caveat)).toMatch(/cap/i);
       // The caveat describes the READ, not the document. When latest_deed is
       // picked out of acris_documents it is the same object, so a plain
       // assignment would publish a caveat field on one list row too.
       expect(body.acris_documents.some((d: Record<string, unknown>) => "caveat" in d)).toBe(false);
-    });
+    }, 30_000);
   });
 });
 

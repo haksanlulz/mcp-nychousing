@@ -36,22 +36,55 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const TRANSPORT_IMPORT = /@modelcontextprotocol\/sdk\/server\/(\w+)\.js/g;
 const ALLOWED_TRANSPORTS = new Set(["stdio", "index"]);
 
+/** Offending imports in one source file. */
+function httpImportOffenders(f: string, src: string): string[] {
+  const offenders: string[] = [];
+  for (const m of src.matchAll(TRANSPORT_IMPORT)) {
+    if (!ALLOWED_TRANSPORTS.has(m[1])) offenders.push(`${f}: ${m[0]}`);
+  }
+  // The HTTP transports are also reachable by these names. Every form that
+  // loads a module names it as a string literal right after `from`, a bare
+  // `import`, `import(` or `require(`; prose and comments do not.
+  const specifiers = [
+    ...src.matchAll(/(?:\bfrom|\bimport|\bimport\s*\(|\brequire\s*\()\s*["']([^"']+)["']/g),
+  ].map((m) => m[1]);
+  for (const bad of ["streamableHttp", "sse", "express", "hono"]) {
+    if (specifiers.some((s) => new RegExp(bad, "i").test(s))) {
+      offenders.push(`${f}: imports ${bad}`);
+    }
+  }
+  return offenders;
+}
+
 describe("dependency surface", () => {
   it("imports only the stdio transport, never an HTTP one", () => {
     const offenders: string[] = [];
     for (const f of ["index.ts", "server.ts"]) {
-      const src = readFileSync(join(ROOT, f), "utf8");
-      for (const m of src.matchAll(TRANSPORT_IMPORT)) {
-        if (!ALLOWED_TRANSPORTS.has(m[1])) offenders.push(`${f}: ${m[0]}`);
-      }
-      // The HTTP transports are also reachable by these names.
-      for (const bad of ["streamableHttp", "sse", "express", "hono"]) {
-        if (new RegExp(`from ["'][^"']*${bad}`, "i").test(src)) {
-          offenders.push(`${f}: imports ${bad}`);
-        }
-      }
+      offenders.push(...httpImportOffenders(f, readFileSync(join(ROOT, f), "utf8")));
     }
     expect(offenders).toEqual([]);
+  });
+
+  // The guard is only worth something if each import form can turn it red.
+  it.each([
+    `import { Hono } from "hono";`,
+    `import "express";`,
+    `const { Hono } = await import("hono");`,
+    `const app = await import('express');`,
+    `export { serve } from "@hono/node-server";`,
+    `const e = require("express");`,
+    `import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";`,
+  ])("flags a planted %s", (planted) => {
+    expect(httpImportOffenders("planted.ts", planted)).not.toEqual([]);
+  });
+
+  it("does not flag the stdio transport or prose naming a package", () => {
+    expect(
+      httpImportOffenders(
+        "ok.ts",
+        `import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";\n// express and hono ship in the SDK's tree\n`,
+      ),
+    ).toEqual([]);
   });
 
   it("declares exactly one runtime dependency", () => {

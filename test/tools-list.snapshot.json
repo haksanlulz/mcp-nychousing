@@ -11,7 +11,7 @@
       "additionalProperties": false,
       "properties": {
         "address": {
-          "description": "Street address, e.g. \"1520 SEDGWICK AVENUE\" (matched case-insensitively as a substring of the 311 incident address).",
+          "description": "Street address, e.g. \"1520 SEDGWICK AVENUE\" (found by whole-word search, so give the full street name: \"Sedg\" does not find \"SEDGWICK\"; then matched case-insensitively within the 311 incident address).",
           "type": "string"
         },
         "borough": {

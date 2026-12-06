@@ -28,55 +28,103 @@ import { fileURLToPath } from "node:url";
 // about the instrument, not the artifact (2026-07-30).
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const pkg = JSON.parse(readFileSync(join(repo, "package.json"), "utf8"));
-const fail = (m) => { console.error(`FAIL: ${m}`); process.exit(1); };
+
+// fail() THROWS rather than calling process.exit(): an exit from inside the try
+// below skips its finally, which leaked the install directory (and a freshly
+// packed tarball) on every failing run.
+class ProbeFail extends Error {}
+const fail = (m) => {
+  throw new ProbeFail(m);
+};
 const ok = (m) => console.log(`  ok  ${m}`);
+// The npm calls run through a shell (npm is a .cmd on Windows), and Node does
+// not quote arguments under shell: true, so a path containing a space split in
+// two. Quote every path that goes through one.
+const q = (p) => `"${p}"`;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 console.log(`pack-probe: ${pkg.name}@${pkg.version}`);
 
 // CONSUME-ONLY MODE. With PACK_PROBE_TARBALL set, skip build+pack and exercise a
 // tarball someone else produced. This exists so the published package can be
-// tested on a Node the BUILD cannot run on: vitest 4 pulls vite 8 (Node
-// ^20.19 || >=22.12), so `npm ci` dies on 18 -- but the shipped tarball is only
-// dist/ plus the MCP SDK and may well run there. A single-stage probe conflated
-// the toolchain's floor with the package's, and asserting a floor nobody has
+// tested on a Node the BUILD cannot run on: the dev toolchain (vitest, vite)
+// declares a higher Node floor than the shipped tarball, which is only dist/
+// plus the MCP SDK and may well run lower. A single-stage probe conflated the
+// toolchain's floor with the package's, and asserting a floor nobody has
 // measured is exactly what this repo keeps catching elsewhere.
 const provided = process.env.PACK_PROBE_TARBALL;
 let tgz;
-if (provided) {
-  if (!existsSync(provided)) fail(`PACK_PROBE_TARBALL does not exist: ${provided}`);
-  tgz = resolve(provided);
-  ok(`consuming prebuilt tarball on node ${process.version}`);
-} else {
-// --- 1. build + pack -------------------------------------------------------
-if (spawnSync("npm", ["run", "build"], { cwd: repo, shell: true }).status !== 0) fail("build");
-const packed = spawnSync("npm", ["pack", "--silent"], { cwd: repo, shell: true, encoding: "utf8" });
-if (packed.status !== 0) fail("npm pack");
-  tgz = packed.stdout.trim().split("\n").pop().trim();
-ok(`packed ${tgz}`);
+let packedHere = false;
+let dir;
+let child;
 
-// The tarball must not carry sources, tests or tooling.
-const listing = spawnSync("npm", ["pack", "--dry-run", "--json"], { cwd: repo, shell: true, encoding: "utf8" });
-// npm's --json shape differs by version: an ARRAY of results on older npm,
-// an OBJECT keyed by package name on newer (observed npm 11, 2026-08-22).
-// Some configs also wrap stdout in notice lines. Parse the JSON span and
-// accept either shape.
-const rawListing = listing.stdout;
-const jsonStart = Math.min(...["[", "{"].map((c) => rawListing.indexOf(c)).filter((i) => i >= 0));
-const jsonEnd = Math.max(rawListing.lastIndexOf("]"), rawListing.lastIndexOf("}"));
-if (!Number.isFinite(jsonStart) || jsonEnd < 0) fail("npm pack --dry-run --json produced no JSON");
-const parsedListing = JSON.parse(rawListing.slice(jsonStart, jsonEnd + 1));
-const listingEntry = Array.isArray(parsedListing) ? parsedListing[0] : Object.values(parsedListing)[0];
-const files = listingEntry.files.map((f) => f.path);
-const leaked = files.filter((f) => /^(test|smoke|tsconfig|\.env|server\.ts|index\.ts)/.test(f));
-if (leaked.length) fail(`tarball leaks non-shippable files: ${leaked.join(", ")}`);
-ok(`tarball is ${files.length} files, no sources or tests`);
+/** Wait until `pred()` is true or `ms` passes. */
+async function waitFor(pred, ms) {
+  const until = Date.now() + ms;
+  while (!pred() && Date.now() < until) await sleep(50);
+  return pred();
 }
 
-// --- 2. install cold, no clone --------------------------------------------
-const dir = mkdtempSync(join(tmpdir(), "packprobe-"));
+/**
+ * Stop the server and everything under it. With shell: true the direct child is
+ * the shell, and kill() on Windows signals cmd.exe and leaves the node server
+ * running; it then holds the install directory, so the teardown's rmSync fails
+ * and the directory is left behind. Closing stdin first lets the server exit on
+ * its own; the process tree is killed only if it does not.
+ */
+async function stopChild() {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  const exited = new Promise((r) => child.once("exit", r));
+  try {
+    child.stdin.end();
+  } catch {
+    /* already closed */
+  }
+  if (await Promise.race([exited.then(() => true), sleep(5000).then(() => false)])) return;
+  if (process.platform === "win32") {
+    spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" });
+  } else {
+    child.kill("SIGKILL");
+  }
+  await Promise.race([exited, sleep(3000)]);
+}
+
 try {
+  if (provided) {
+    if (!existsSync(provided)) fail(`PACK_PROBE_TARBALL does not exist: ${provided}`);
+    tgz = resolve(provided);
+    ok(`consuming prebuilt tarball on node ${process.version}`);
+  } else {
+    // --- 1. build + pack -----------------------------------------------------
+    if (spawnSync("npm", ["run", "build"], { cwd: repo, shell: true }).status !== 0) fail("build");
+    const packed = spawnSync("npm", ["pack", "--silent"], { cwd: repo, shell: true, encoding: "utf8" });
+    if (packed.status !== 0) fail("npm pack");
+    tgz = join(repo, packed.stdout.trim().split("\n").pop().trim());
+    packedHere = true;
+    ok(`packed ${tgz}`);
+
+    // The tarball must not carry sources, tests or tooling.
+    const listing = spawnSync("npm", ["pack", "--dry-run", "--json"], { cwd: repo, shell: true, encoding: "utf8" });
+    // npm's --json shape differs by version: an ARRAY of results on older npm,
+    // an OBJECT keyed by package name on newer (observed npm 11, 2026-08-22).
+    // Some configs also wrap stdout in notice lines. Parse the JSON span and
+    // accept either shape.
+    const rawListing = listing.stdout;
+    const jsonStart = Math.min(...["[", "{"].map((c) => rawListing.indexOf(c)).filter((i) => i >= 0));
+    const jsonEnd = Math.max(rawListing.lastIndexOf("]"), rawListing.lastIndexOf("}"));
+    if (!Number.isFinite(jsonStart) || jsonEnd < 0) fail("npm pack --dry-run --json produced no JSON");
+    const parsedListing = JSON.parse(rawListing.slice(jsonStart, jsonEnd + 1));
+    const listingEntry = Array.isArray(parsedListing) ? parsedListing[0] : Object.values(parsedListing)[0];
+    const files = listingEntry.files.map((f) => f.path);
+    const leaked = files.filter((f) => /^(test|smoke|tsconfig|\.env|server\.ts|index\.ts)/.test(f));
+    if (leaked.length) fail(`tarball leaks non-shippable files: ${leaked.join(", ")}`);
+    ok(`tarball is ${files.length} files, no sources or tests`);
+  }
+
+  // --- 2. install cold, no clone ----------------------------------------------
+  dir = mkdtempSync(join(tmpdir(), "packprobe-"));
   writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "packprobe", version: "1.0.0", private: true }));
-  const inst = spawnSync("npm", ["install", "--silent", provided ? tgz : join(repo, tgz)], { cwd: dir, shell: true, encoding: "utf8" });
+  const inst = spawnSync("npm", ["install", "--silent", q(tgz)], { cwd: dir, shell: true, encoding: "utf8" });
   if (inst.status !== 0) fail(`cold install failed: ${inst.stderr?.slice(0, 400)}`);
   ok("installed into a clean project");
 
@@ -89,41 +137,67 @@ try {
   // (That toothless version was written first and caught by mutation-probing it.)
   const isWin = process.platform === "win32";
   const shim = resolve(dir, "node_modules", ".bin", isWin ? `${binName}.cmd` : binName);
-  const child = spawn(`"${shim}"`, [], { stdio: ["pipe", "pipe", "pipe"], cwd: dir, shell: true });
+  child = spawn(q(shim), [], { stdio: ["pipe", "pipe", "pipe"], cwd: dir, shell: true });
+  // A ChildProcess 'error' with no listener (a failed spawn, EPIPE on writing
+  // to a dead stdin) is an uncaught exception that escapes this try and skips
+  // the finally. Recorded here and reported as a FAIL line instead.
+  let spawnError = null;
+  const noteError = (e) => {
+    spawnError ??= e;
+  };
+  child.on("error", noteError);
+  child.stdin.on("error", noteError);
   let out = "", err = "";
   child.stdout.on("data", (d) => (out += d));
   child.stderr.on("data", (d) => (err += d));
-  const send = (o) => child.stdin.write(JSON.stringify(o) + "\n");
+  const send = (o) => {
+    if (child.stdin.writable) child.stdin.write(JSON.stringify(o) + "\n");
+  };
+  const messages = () =>
+    out.split("\n").filter(Boolean)
+      .map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+  const reply = (id) => messages().find((m) => m.id === id);
+  const gone = () => child.exitCode !== null || spawnError !== null;
 
+  // The MCP lifecycle, as a host runs it: initialize, wait for its result, send
+  // notifications/initialized, and only then make a normal request. A server
+  // may refuse anything but ping before the notification.
   send({ jsonrpc: "2.0", id: 1, method: "initialize",
     params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "pack-probe", version: "1.0.0" } } });
-  await new Promise((r) => setTimeout(r, 1200));
-  send({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
-  await new Promise((r) => setTimeout(r, 2000));
-  child.kill();
-  // Windows keeps a lock on the install dir until the child is really gone;
-  // without this wait, teardown throws EBUSY and masks the probe's own verdict.
-  await new Promise((r) => { child.once("exit", r); setTimeout(r, 3000); });
-
-  const msgs = out.split("\n").filter(Boolean)
-    .map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
-  const init = msgs.find((m) => m.id === 1);
-  const tools = msgs.find((m) => m.id === 2);
-
+  await waitFor(() => reply(1) || gone(), 10_000);
+  const init = reply(1);
+  if (spawnError) fail(`the installed binary could not be run: ${spawnError.message}. stderr: ${err.slice(0, 500)}`);
   if (!init?.result) fail(`no initialize response. stderr: ${err.slice(0, 500)}`);
   ok(`initialize -> ${init.result.serverInfo?.name}@${init.result.serverInfo?.version}`);
 
+  send({ jsonrpc: "2.0", method: "notifications/initialized" });
+  send({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
+  await waitFor(() => reply(2) || gone(), 10_000);
+  const tools = reply(2);
+  if (spawnError) fail(`the installed binary failed: ${spawnError.message}. stderr: ${err.slice(0, 500)}`);
+
   const list = tools?.result?.tools;
-  if (!Array.isArray(list) || list.length === 0) fail(`tools/list returned nothing. stderr: ${err.slice(0, 500)}`);
+  if (!Array.isArray(list) || list.length === 0) {
+    fail(`tools/list returned nothing${tools?.error ? ` (error: ${tools.error.message})` : ""}. stderr: ${err.slice(0, 500)}`);
+  }
   const malformed = list.filter((t) => !t.name || !t.description || !t.inputSchema);
   if (malformed.length) fail(`tools missing name/description/inputSchema: ${malformed.map((t) => t.name).join(", ")}`);
   ok(`tools/list -> ${list.length}: ${list.map((t) => t.name).join(", ")}`);
 
   console.log("PASS — the published artifact starts and serves its tools.");
+} catch (e) {
+  console.error(e instanceof ProbeFail ? `FAIL: ${e.message}` : `FAIL: probe error: ${e?.stack ?? e}`);
+  process.exitCode = 1;
 } finally {
+  // The server is stopped before the directory it runs from is removed.
   // Teardown is best-effort and must never decide the verdict: an EBUSY on a
   // temp directory is not a failure of the artifact under test.
-  try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* leave it to the OS */ }
+  await stopChild();
+  if (dir) {
+    try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* leave it to the OS */ }
+  }
   // Only remove a tarball WE created; in consume mode it belongs to the caller.
-  if (!provided) { try { rmSync(join(repo, tgz ?? ""), { force: true }); } catch { /* ignore */ } }
+  if (packedHere && tgz) {
+    try { rmSync(tgz, { force: true }); } catch { /* ignore */ }
+  }
 }

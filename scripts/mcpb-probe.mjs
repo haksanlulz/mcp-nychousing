@@ -156,7 +156,13 @@ try {
     method: "initialize",
     params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "mcpb-probe", version: "1.0.0" } },
   });
-  await new Promise((r) => setTimeout(r, 1500));
+  // The MCP lifecycle, as a host runs it: wait for the initialize result, send
+  // notifications/initialized, and only then make a normal request. A server
+  // may refuse anything but ping before the notification.
+  for (let waited = 0; waited < 10_000 && !/"id":1[,}]/.test(out) && child.exitCode === null; waited += 50) {
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  send({ jsonrpc: "2.0", method: "notifications/initialized" });
   send({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
   await new Promise((r) => setTimeout(r, 2500));
   child.kill();
